@@ -920,6 +920,13 @@ func _analyze() -> void:
 				record.order = lane_order(lane).find(node_id)
 				_versions["%d/%s" % [node_id, record.slot]] = record
 
+# The node id an issue of issues is about, -1 when it isn't about a node of the model.
+func issue_node_id(issue: Dictionary) -> int:
+	if not issue.has("node") or not issue.has("view") or not issue.has("lane"):
+		return -1
+	var lane := _lane_at(issue.view, issue.lane)
+	return _node_at(lane, issue.node) if not lane.is_empty() else -1
+
 func _lane_at(view_index: int, lane_index: int) -> Dictionary:
 	if view_index < 0 or view_index >= views.size():
 		return {}

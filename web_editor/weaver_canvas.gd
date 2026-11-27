@@ -26,6 +26,8 @@ const END_MARGIN := 40.0 # free space after the content's right and bottom edges
 signal highlight_changed(resource: Resource)
 signal status_changed(text: String, ok: bool)
 signal zoom_changed(zoom: float)
+# A failed action, for the panel's problem list. Hover feedback goes to status_changed instead.
+signal error_reported(text: String)
 
 var model: WeaverModel:
 	set(value):
@@ -75,6 +77,7 @@ func _init() -> void:
 
 	node_scripts = WeaverNodeScripts.new()
 	node_scripts.status.connect(show_status)
+	node_scripts.error_reported.connect(report_error)
 	add_child(node_scripts)
 
 	_picker = WeaverSlotPicker.new()
@@ -249,7 +252,7 @@ func confirm_share(res: WeaverResource, node_id: int, slot: StringName) -> void:
 	var share := func():
 		var error := model.share_resource(res, node_id, slot)
 		if not error.is_empty():
-			show_status(error, false)
+			report_error(error)
 	_confirm(text, "Share", share, "Share %s with later views?" % res.resource_name)
 
 func rename_resource(res: Resource) -> void:
@@ -257,6 +260,9 @@ func rename_resource(res: Resource) -> void:
 
 func show_status(text: String, ok: bool) -> void:
 	status_changed.emit(text, ok)
+
+func report_error(text: String) -> void:
+	error_reported.emit(text)
 
 # Opens a node's resource (WeaverWebNode / CompositorEffect) in the Inspector.
 func inspect_node(node_id: int) -> void:

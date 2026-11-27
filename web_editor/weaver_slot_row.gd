@@ -107,6 +107,6 @@ func accept(data: Variant) -> void:
 		"bind":
 			var error := canvas.model.bind_slot(node_id, slot.name, res)
 			if not error.is_empty():
-				canvas.show_status(error, false)
+				canvas.report_error(error)
 		"share":
 			canvas.confirm_share(res, node_id, slot.name)

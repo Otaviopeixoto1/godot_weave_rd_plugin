@@ -10,7 +10,6 @@ class_name WeaverPanel
 # New... (creates and saves an empty web). Edits are written to the web right away and saved with Save, Ctrl+S or
 # Save All in the editor; switching to another web saves the current one first. The last opened web is reopened
 # the next time the editor starts.
-# Frame resources and their bindings are still prototype data kept in memory (see WeaverModel).
 #
 
 enum WebMenuId { NEW = 1000, OPEN, SHOW, INSPECT, CLOSE }
@@ -24,7 +23,7 @@ var _web_menu: MenuButton
 var _add_view: Button
 var _save: Button
 var _reload: Button
-var _issues: Label
+var _problems: WeaverProblems
 var _zoom: Button
 var _open_dialog: EditorFileDialog
 var _new_dialog: EditorFileDialog
@@ -74,20 +73,16 @@ func _init() -> void:
 Click (or Ctrl+0 over the board) to reset to 100%."
 	toolbar.add_child(_zoom)
 
-	_issues = Label.new()
-	_issues.mouse_filter = Control.MOUSE_FILTER_PASS
-	toolbar.add_child(_issues)
+	_problems = WeaverProblems.new()
+	toolbar.add_child(_problems)
 
-	var note := Label.new()
-	note.text = "Frame resources (chips) are prototype data: not saved. Hover a chip to see its links, drag it onto a card to bind."
-	note.add_theme_color_override("font_color", WeaverStyle.MUTED_TEXT)
-	note.clip_text = true
-	note.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	note.mouse_filter = Control.MOUSE_FILTER_PASS
-	note.tooltip_text = note.text
-	toolbar.add_child(note)
+	# Transient feedback only (drag hints, "Saved ..."): one clipped line, the full text in its tooltip.
 	_status = Label.new()
 	_status.horizontal_alignment = HORIZONTAL_ALIGNMENT_RIGHT
+	_status.clip_text = true
+	_status.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
+	_status.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_status.mouse_filter = Control.MOUSE_FILTER_PASS
 	toolbar.add_child(_status)
 
 	var split := VSplitContainer.new()
@@ -100,6 +95,8 @@ Click (or Ctrl+0 over the board) to reset to 100%."
 	_canvas.size_flags_stretch_ratio = 2.0
 	_canvas.custom_minimum_size.y = 220
 	_canvas.status_changed.connect(_on_status_changed)
+	_canvas.error_reported.connect(report_error)
+	_problems.setup(model, _canvas)
 	_canvas.zoom_changed.connect(func(zoom: float): _zoom.text = "%d%%" % roundi(zoom * 100.0))
 	_zoom.pressed.connect(func(): _canvas.set_zoom(1.0))
 	split.add_child(_canvas)
@@ -149,7 +146,7 @@ func open_web(web: WeaverWeb) -> void:
 func open_web_path(path: String) -> void:
 	var web := ResourceLoader.load(path) as WeaverWeb
 	if web == null:
-		show_status("%s is not a WeaverWeb." % path.get_file(), false)
+		report_error("%s is not a WeaverWeb." % path.get_file())
 		return
 	open_web(web)
 
@@ -161,7 +158,7 @@ func create_web(path: String) -> void:
 	web.resource_path = path
 	var err := ResourceSaver.save(web, path)
 	if err != OK:
-		show_status("Couldn't save %s (%s)." % [path, error_string(err)], false)
+		report_error("Couldn't save %s (%s)." % [path, error_string(err)])
 		return
 	EditorInterface.get_resource_filesystem().update_file(path)
 	open_web(web)
@@ -174,13 +171,17 @@ func save_web() -> void:
 		EditorInterface.get_resource_filesystem().update_file(model.web.resource_path)
 		show_status("Saved %s" % model.web_name(), true)
 	else:
-		show_status("Couldn't save %s (%s)." % [model.web_name(), error_string(err)], false)
+		report_error("Couldn't save %s (%s)." % [model.web_name(), error_string(err)])
 
 func has_unsaved_web() -> bool:
 	return model.has_web() and model.dirty
 
 func show_status(text: String, ok: bool) -> void:
 	_on_status_changed(text, ok)
+
+# A failed action: added to the problem list (not shown as status text).
+func report_error(text: String) -> void:
+	_problems.report(text)
 
 
 func _make_dialog(mode: EditorFileDialog.FileMode, title: String) -> EditorFileDialog:
@@ -244,19 +245,10 @@ func _update_toolbar() -> void:
 	_reload.disabled = not has_web
 	_add_view.disabled = not has_web
 
-	# Problems that stop the web from binding to a scene (WeaverWeb.validate()).
-	var errors := 0
-	var lines: PackedStringArray = []
-	if has_web:
-		for issue in model.web.validate():
-			if issue.severity == "error":
-				errors += 1
-			lines.append("%s: %s" % [String(issue.severity).capitalize(), issue.message])
-	_issues.visible = not lines.is_empty()
-	_issues.text = "%d issue%s" % [lines.size(), "" if lines.size() == 1 else "s"]
-	_issues.tooltip_text = "\n".join(lines)
-	_issues.add_theme_color_override("font_color", WeaverStyle.INVALID if errors > 0 else WeaverStyle.MUTED_TEXT)
+	# The web's problems (WeaverModel.issues, from WeaverWeb.validate()) and the reported errors.
+	_problems.refresh()
 
 func _on_status_changed(text: String, ok: bool) -> void:
 	_status.text = text
+	_status.tooltip_text = text
 	_status.add_theme_color_override("font_color", WeaverStyle.VALID if ok else WeaverStyle.INVALID)

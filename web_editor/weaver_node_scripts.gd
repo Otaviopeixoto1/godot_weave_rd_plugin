@@ -39,7 +39,8 @@ func _cleanup() -> void:
 	pass
 """
 
-signal status(text: String, ok: bool)
+signal status(text: String, ok: bool) # Success and transient feedback.
+signal error_reported(text: String) # A failed action, for the problem list.
 
 var model: WeaverModel
 
@@ -87,7 +88,7 @@ func pick_node_class(title: String, current: String, on_chosen: Callable) -> voi
 func add_node(view_id: int, lane_id: int, stage: int) -> void:
 	var on_chosen := func(type_name: String):
 		if model.add_node(view_id, lane_id, stage, "", type_name) < 0:
-			status.emit("\"%s\" is not a WeaverWebNode type." % type_name, false)
+			error_reported.emit("\"%s\" is not a WeaverWebNode type." % type_name)
 	pick_node_class("Add a node to %s" % WeaverModel.STAGE_NAMES[stage], "WeaverWebNode", on_chosen)
 
 func change_class(node_id: int) -> void:
@@ -100,7 +101,10 @@ func change_class(node_id: int) -> void:
 		current = script.get_global_name()
 	var on_chosen := func(type_name: String):
 		var err := model.change_node_type(node_id, type_name)
-		status.emit(err if not err.is_empty() else "\"%s\" is now a %s." % [model.node_name(node_id), type_name], err.is_empty())
+		if not err.is_empty():
+			error_reported.emit(err)
+		else:
+			status.emit("\"%s\" is now a %s." % [model.node_name(node_id), type_name], true)
 	pick_node_class("Change the class of \"%s\"" % model.node_name(node_id), current, on_chosen)
 
 
@@ -133,7 +137,7 @@ func _on_script_created(script: Script) -> void:
 		return
 	var err := model.set_node_script(node_id, script)
 	if not err.is_empty():
-		status.emit("Can't attach the script: " + err, false)
+		error_reported.emit("Can't attach the script: " + err)
 		return
 	status.emit("Attached %s to \"%s\"." % [script.resource_path.get_file(), model.node_name(node_id)], true)
 	edit_script(node_id)
