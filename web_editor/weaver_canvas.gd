@@ -7,9 +7,9 @@ class_name WeaverCanvas
 # one column per stage inside each lane (WeaverSpider). Short arrows show the order: between views, between the stage
 # columns of a lane (WeaverSpider) and between the cards of a column.
 #
-# Resources: above the views, one WeaverSharedTrack per shared resource. Each lane shows its resources (made by
-# its nodes' create slots; drag them into slots) and the shared resources it provides. Hovering a chip (or a matrix row) outlines
-# every chip of that resource on a transparent overlay.
+# Resources: above the views, one WeaverSharedTrack per shared resource; lane resources show on the slot chips of the
+# nodes that create, write and read them. Hovering a chip (or a matrix row) outlines every chip of that resource on a
+# transparent overlay.
 #
 
 # Where the RIGHT arrows sit from the top, so they line up with the stage names / view headers.
@@ -420,7 +420,6 @@ func _build_lane(view: Dictionary, lane_index: int) -> Control:
 	var remove := WeaverStyle.small_button("×", "Remove this lane (WeaverSpider) from the view")
 	remove.pressed.connect(func(): _confirm("Remove lane \"%s\" and all its nodes from the view?" % WeaverModel.slot_name(lane.slot), "Remove", model.remove_lane.bind(view_id, lane_id)))
 	header.add_child(remove)
-	_build_lane_resources(box, view, lane)
 
 	# Stage columns left to right in run order, with a short arrow between each pair.
 	var columns := HBoxContainer.new()
@@ -701,7 +700,10 @@ func _draw_overlay() -> void:
 	var color := WeaverModel.resource_color(_hl_resource)
 	var to_local := _overlay.get_global_transform().affine_inverse()
 	var centers := PackedVector2Array()
-	for chip in _chips.get(_hl_resource, []):
+	var chips: Array = []
+	for res in model.highlight_group(_hl_resource):
+		chips.append_array(_chips.get(res, []))
+	for chip in chips:
 		if not is_instance_valid(chip) or not (chip as Control).is_visible_in_tree():
 			continue
 		var rect: Rect2 = to_local * (chip as Control).get_global_rect()
@@ -712,81 +714,6 @@ func _draw_overlay() -> void:
 	sorted.sort_custom(func(a, b): return a.x < b.x or (a.x == b.x and a.y < b.y))
 	for i in range(1, sorted.size()):
 		_overlay.draw_line(sorted[i - 1], sorted[i], Color(color, 0.5), 1.0, true)
-
-
-# Resources of a lane (drag them into slots) and the shared resources it provides.
-func _build_lane_resources(box: VBoxContainer, view: Dictionary, lane: Dictionary) -> void:
-	var view_id: int = view.id
-	var lane_id: int = lane.id
-	var view_index := model.views.find(view)
-
-	var tray := HFlowContainer.new()
-	tray.add_theme_constant_override("h_separation", 4)
-	tray.add_theme_constant_override("v_separation", 4)
-	box.add_child(tray)
-	var label := Label.new()
-	label.text = "resources"
-	label.add_theme_color_override("font_color", WeaverStyle.MUTED_TEXT)
-	tray.add_child(label)
-	var lane_errors := model.lane_issues(lane_id)
-	for res in model.lane_resources(view_id, lane_id):
-		var version := model.lane_resource_version(res)
-		var creator := model.creator_of(res)
-		var problems: Array = lane_errors.filter(func(i): return " %s" % res.resource_name in String(i.message))
-		var tooltip := "%s %s, %s.\nDrag it into a slot. Right-click to rename." % [
-				WeaverModel.kind_name(res.kind, res.shape).capitalize(), res.resource_name,
-				"created by %s" % model.node_name(creator) if creator >= 0 else "nothing creates it anymore (no create slot is bound to it)"]
-		for issue in problems:
-			tooltip = String(issue.message) + "\n" + tooltip
-		var chip := WeaverChip.new().setup(self, res, WeaverModel.display_name(res) + (" v%d" % version if version > 0 else ""), WeaverChip.Look.SOLID, tooltip,
-				problems.any(func(i): return i.severity == "error"),
-				func(): _confirm("Remove the resource \"%s\" and its bindings from the lane?" % res.resource_name, "Remove", model.remove_lane_resource.bind(res)),
-				"Remove the resource")
-		chip.on_context = rename_resource.bind(res)
-		tray.add_child(chip)
-
-	# Shared resources this lane's view provides.
-	var provided: Array = model.shared_resources().filter(func(sr): return model.shared_source_view(sr) == view_index)
-	if not provided.is_empty():
-		var row := HFlowContainer.new()
-		row.add_theme_constant_override("h_separation", 4)
-		box.add_child(row)
-		var provides_label := Label.new()
-		provides_label.text = "provides"
-		provides_label.add_theme_color_override("font_color", WeaverStyle.MUTED_TEXT)
-		row.add_child(provides_label)
-		for shared in provided:
-			var source: WeaverResource = model.provided_by(view_id, lane_id, shared)
-			var chip: WeaverChip
-			if source != null:
-				chip = WeaverChip.new().setup(self, shared, "◆ %s ← %s v%d" % [WeaverModel.display_name(shared), WeaverModel.display_name(source), model.lane_resource_version(source)],
-						WeaverChip.Look.SOLID, "This lane provides %s as %s to the later views. Drop another resource of the lane here to change it." % [
-						source.resource_name, shared.resource_name], false, model.unprovide.bind(view_id, lane_id, shared), "Stop providing it")
-			else:
-				chip = WeaverChip.new().setup(self, shared, "needs: ◆ %s" % WeaverModel.display_name(shared), WeaverChip.Look.DASHED,
-						"Another lane of this view provides %s, so this one must too. Drop one of this lane's resources here." % shared.resource_name, true)
-			chip.on_can_drop = func(data) -> String:
-				if not data is Dictionary or data.get("kind") != "weave_resource" or not data.resource is WeaverResource:
-					return "Drop a resource of this lane."
-				var res: WeaverResource = data.resource
-				if not model.lane_resources(view_id, lane_id).has(res):
-					return "Only a resource of this lane can be provided by it."
-				if res.kind != shared.kind or res.shape != shared.shape:
-					return "%s is %s." % [shared.resource_name, WeaverModel.kind_phrase(shared.kind, shared.shape)]
-				return ""
-			chip.on_drop = func(data): model.provide(view_id, lane_id, shared, data.resource)
-			row.add_child(chip)
-
-	# Lane problems that are not about one slot.
-	var other: Array = lane_errors.filter(func(i): return not model.lane_resources(view_id, lane_id).any(func(r): return " %s" % r.resource_name in String(i.message)))
-	if not other.is_empty():
-		var warning := Label.new()
-		var errors := other.filter(func(i): return i.severity == "error").size()
-		warning.text = "! %d issue%s" % [other.size(), "" if other.size() == 1 else "s"]
-		warning.tooltip_text = "\n".join(other.map(func(i): return String(i.message)))
-		warning.mouse_filter = Control.MOUSE_FILTER_STOP
-		warning.add_theme_color_override("font_color", WeaverStyle.INVALID if errors > 0 else WeaverStyle.MUTED_TEXT)
-		box.add_child(warning)
 
 
 # The track cells follow the widths of the view panels below.

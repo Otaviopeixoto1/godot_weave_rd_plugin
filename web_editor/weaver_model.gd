@@ -307,7 +307,9 @@ func set_node_script(node_id: int, script: Script) -> String:
 		return "Unknown node."
 	if script != null and not ClassDB.is_parent_class(script.get_instance_base_type(), res.get_class()):
 		return "%s extends %s, not %s." % [script.resource_path.get_file(), script.get_instance_base_type(), res.get_class()]
+	var made_before := created_resources(node_id)
 	res.set_script(script)
+	_drop_uncreated(node_id, made_before)
 	_edited()
 	return ""
 
@@ -321,6 +323,7 @@ func change_node_type(node_id: int, type_name: String) -> String:
 	var res := instantiate_node_type(type_name)
 	if res == null:
 		return "\"%s\" is not a WeaverWebNode type." % type_name
+	var made_before := created_resources(node_id)
 	for property in ["resource_name", "enabled", "stage", "access_resolved_color", "access_resolved_depth", "needs_motion_vectors", "needs_normal_roughness", "needs_separate_specular"]:
 		res.set(property, old.get(property))
 	_ids.erase(old)
@@ -335,8 +338,47 @@ func change_node_type(node_id: int, type_name: String) -> String:
 				b.node = res
 			if b.after == old:
 				b.after = res
+	_drop_uncreated(node_id, made_before)
 	_edited()
 	return ""
+
+# After a node's script or type changed: the resources it created through create slots it no longer has go, like
+# when the node is removed (the slots reading them show as unbound). Only explicit edits do this: a script that fails
+# to parse for a moment, or a web edited elsewhere, never loses resources on reload (validation reports them instead).
+func _drop_uncreated(node_id: int, made_before: Array) -> void:
+	var made_now := created_resources(node_id)
+	for res in made_before:
+		if not made_now.has(res):
+			_drop_lane_resource(res)
+
+# A lane resource no create slot is bound to, named in a validation issue of its lane ("nothing creates X", "the
+# resource X is not used"), or null. The problem list offers to remove it.
+func uncreated_resource_of(issue: Dictionary) -> WeaverResource:
+	if not issue.has("view") or not issue.has("lane") or int(issue.get("node", -1)) >= 0:
+		return null
+	var lane := _lane_at(issue.view, issue.lane)
+	if lane.is_empty():
+		return null
+	var message := String(issue.message)
+	for res in Array((lane.resource as WeaverSpider).resources):
+		if res == null or creator_of(res) >= 0:
+			continue
+		if ("nothing creates %s " % res.resource_name) in message or ("the resource %s is not used" % res.resource_name) in message:
+			return res
+	return null
+
+# The resources a hover on res outlines: a shared resource, with the lane resources its source view provides to it.
+func highlight_group(res: Resource) -> Array:
+	if not res is WeaverSharedResource:
+		return [res]
+	var group: Array = [res]
+	var source := shared_source_view(res)
+	if source >= 0:
+		for lane in views[source].lanes:
+			var provided := provided_by(views[source].id, lane.id, res)
+			if provided != null and not group.has(provided):
+				group.append(provided)
+	return group
 
 # A new resource of a WeaverWebNode type: a native class (WeaverWebNode or derived) or a global script class extending
 # one. Script classes are built as their native base with the script attached, so no script code runs in the editor

@@ -133,7 +133,16 @@ func _fill_list() -> void:
 	for issue in problems:
 		var node_id := model.issue_node_id(issue)
 		var tip := "Click to show the node." if node_id >= 0 else ""
-		_list.add_child(_row(issue.severity == "error", String(issue.message), "", 1, node_id, tip))
+		var row := _row(issue.severity == "error", String(issue.message), "", 1, node_id, tip)
+		# A lane resource nothing creates (its create slot is gone): it can only be removed from here.
+		var uncreated := model.uncreated_resource_of(issue)
+		if uncreated != null:
+			var remove := Button.new()
+			remove.text = "Remove %s" % WeaverModel.display_name(uncreated)
+			remove.tooltip_text = "Remove the resource %s, its bindings and what it provides." % uncreated.resource_name
+			remove.pressed.connect(model.remove_lane_resource.bind(uncreated))
+			row.get_child(0).add_child(remove)
+		_list.add_child(row)
 
 	_list.add_child(HSeparator.new())
 	var header := HBoxContainer.new()
