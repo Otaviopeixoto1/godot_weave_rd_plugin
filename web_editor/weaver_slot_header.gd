@@ -95,7 +95,7 @@ func _gui_input(event: InputEvent) -> void:
 	elif mb.button_index == MOUSE_BUTTON_RIGHT:
 		_menu.set_item_disabled(_menu.get_item_index(MenuId.RENAME), slot == null)
 		_menu.reset_size()
-		_menu.popup(Rect2i(Vector2i(get_screen_position() + mb.position), Vector2i.ZERO))
+		_menu.popup(Rect2i(Vector2i(get_screen_transform() * mb.position), Vector2i.ZERO)) # Scaled by the board zoom.
 		accept_event()
 
 

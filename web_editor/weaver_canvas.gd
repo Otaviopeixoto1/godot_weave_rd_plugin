@@ -16,8 +16,16 @@ class_name WeaverCanvas
 const COLUMN_ARROW_Y := 18.0
 const VIEW_ARROW_Y := 22.0
 
+const EDGE_MARGIN := 40.0 # px from the board edge where dragging pans
+const EDGE_SPEED := 1200.0 # px/s at the very edge
+const ZOOM_MIN := 0.3
+const ZOOM_MAX := 1.5
+const ZOOM_STEP := 1.1
+const END_MARGIN := 40.0 # free space after the content's right and bottom edges
+
 signal highlight_changed(resource: Resource)
 signal status_changed(text: String, ok: bool)
+signal zoom_changed(zoom: float)
 
 var model: WeaverModel:
 	set(value):
@@ -27,7 +35,16 @@ var model: WeaverModel:
 # Script / class actions of the cards (attach script, change class, add a node of a class).
 var node_scripts: WeaverNodeScripts
 
-var _scroll: ScrollContainer
+var _board: Control
+var _content: VBoxContainer
+var _h_bar: HScrollBar
+var _v_bar: VScrollBar
+var _pan := Vector2.ZERO # content position on the board (<= 0)
+var _zoom := 1.0
+var _panning := false
+var _mouse := Vector2.ZERO # Last mouse position seen by _input() (global): exact for pushed events too.
+var _syncing_bars := false
+var _content_resize_queued := false
 var _tracks_box: VBoxContainer
 var _views_box: HBoxContainer
 var _overlay: Control
@@ -70,20 +87,33 @@ func _init() -> void:
 	_confirm_dialog.confirmed.connect(func(): _confirm_action.call())
 	add_child(_confirm_dialog)
 
-	_scroll = ScrollContainer.new()
-	_scroll.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
-	add_child(_scroll)
+	_board = Control.new()
+	_board.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	_board.clip_contents = true
+	_board.mouse_filter = Control.MOUSE_FILTER_PASS
+	_board.resized.connect(_apply_view)
+	add_child(_board)
 
-	var content := VBoxContainer.new()
-	content.add_theme_constant_override("separation", 2)
-	_scroll.add_child(content)
+	_content = VBoxContainer.new()
+	_content.add_theme_constant_override("separation", 2)
+	_content.minimum_size_changed.connect(_queue_content_resize)
+	_board.add_child(_content)
 	_tracks_box = VBoxContainer.new()
 	_tracks_box.add_theme_constant_override("separation", 0)
-	content.add_child(_tracks_box)
+	_content.add_child(_tracks_box)
 	_views_box = HBoxContainer.new()
 	_views_box.add_theme_constant_override("separation", 4)
 	_views_box.sort_children.connect(_sync_tracks)
-	content.add_child(_views_box)
+	_content.add_child(_views_box)
+
+	_h_bar = HScrollBar.new()
+	_h_bar.set_anchors_and_offsets_preset(Control.PRESET_BOTTOM_WIDE)
+	_h_bar.value_changed.connect(func(v: float): _on_bar_changed(Vector2(-v, _pan.y)))
+	add_child(_h_bar)
+	_v_bar = VScrollBar.new()
+	_v_bar.set_anchors_and_offsets_preset(Control.PRESET_RIGHT_WIDE)
+	_v_bar.value_changed.connect(func(v: float): _on_bar_changed(Vector2(_pan.x, -v)))
+	add_child(_v_bar)
 
 	_overlay = Control.new()
 	_overlay.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
@@ -99,12 +129,17 @@ func _init() -> void:
 	_drop_catcher.set_drag_forwarding(Callable(), _catcher_can_drop, _catcher_drop)
 	add_child(_drop_catcher)
 
-	_scroll.get_h_scroll_bar().value_changed.connect(func(_v): _overlay.queue_redraw())
-	_scroll.get_v_scroll_bar().value_changed.connect(func(_v): _overlay.queue_redraw())
+
+
+func _ready() -> void:
+	set_process(false) # Only while something is dragged (edge panning).
 
 
 func _notification(what: int) -> void:
+	if what == NOTIFICATION_DRAG_BEGIN:
+		set_process(true)
 	if what == NOTIFICATION_DRAG_END:
+		set_process(false)
 		for card in _cards.values():
 			card.set_drop_state(WeaverCard.DropState.NONE)
 		for row in _slot_rows:
@@ -178,11 +213,20 @@ func begin_resource_drag(resource: Resource) -> void:
 		if is_instance_valid(row):
 			row.set_drop_hint(resource)
 
-# Scrolls to a node's card.
+# Pans so a node's card is fully visible (a margin from the board edges), like ScrollContainer.ensure_control_visible().
 func focus_node(node_id: int) -> void:
 	var card: Control = _cards.get(node_id)
-	if card != null and is_instance_valid(card):
-		_scroll.ensure_control_visible(card)
+	if card == null or not is_instance_valid(card):
+		return
+	var rect := card.get_global_rect()
+	var view := _board.get_global_rect().grow(-20.0)
+	var shift := Vector2.ZERO
+	for axis in 2:
+		if rect.position[axis] < view.position[axis] or rect.size[axis] > view.size[axis]:
+			shift[axis] = view.position[axis] - rect.position[axis]
+		elif rect.end[axis] > view.end[axis]:
+			shift[axis] = view.end[axis] - rect.end[axis]
+	set_pan(_pan + shift)
 
 func confirm(text: String, ok_text: String, action: Callable) -> void:
 	_confirm(text, ok_text, action)
@@ -257,7 +301,7 @@ func pick_lane_slot(near: Control, view_id: int, lane_id: int = -1) -> void:
 	_picker.open(WeaverSlotLibrary.KIND_CAMERA, title, model.used_camera_slots(view_id, lane_id), _model_slots(false), on_chosen, _screen_rect(near))
 
 func _screen_rect(control: Control) -> Rect2:
-	return Rect2(control.get_screen_position(), control.size)
+	return Rect2(control.get_screen_position(), control.get_global_rect().size) # Scaled by the zoom.
 
 func rename_slot(slot: Resource) -> void:
 	if slot == null:
@@ -387,6 +431,142 @@ func _build_lane(view: Dictionary, lane_index: int) -> Control:
 
 
 #
+# Navigation: pan, zoom, edge panning while dragging
+#
+func get_pan() -> Vector2:
+	return _pan
+
+func get_zoom() -> float:
+	return _zoom
+
+func set_pan(pan: Vector2) -> void:
+	_pan = pan
+	_apply_view()
+
+# Zooms around a point of the board (board coordinates; the center when none is given): the content under it stays put.
+func set_zoom(zoom: float, anchor := Vector2(-1.0, -1.0)) -> void:
+	zoom = clampf(zoom, ZOOM_MIN, ZOOM_MAX)
+	if is_equal_approx(zoom, _zoom):
+		return
+	var point := anchor if anchor.x >= 0.0 else _board.size * 0.5
+	var under := (point - _pan) / _zoom
+	_zoom = zoom
+	_pan = point - under * _zoom
+	_apply_view()
+	zoom_changed.emit(_zoom)
+
+# The content at the current pan and zoom, with the pan kept so the content can't leave the board.
+func _apply_view() -> void:
+	if _content == null:
+		return
+	var scaled := _content.size * _zoom
+	var lowest := Vector2(minf(0.0, _board.size.x - scaled.x - END_MARGIN), minf(0.0, _board.size.y - scaled.y - END_MARGIN))
+	_pan = _pan.clamp(lowest, Vector2.ZERO)
+	_content.position = _pan
+	_content.scale = Vector2(_zoom, _zoom)
+	_sync_bars(scaled)
+	_overlay.queue_redraw()
+	# A drop marker drawn for the old position follows the content.
+	if _drop_catcher.visible and get_viewport() != null and get_viewport().gui_is_dragging():
+		_catcher_can_drop(_drop_catcher.get_global_transform().affine_inverse() * _mouse, get_viewport().gui_get_drag_data())
+
+func _sync_bars(scaled: Vector2) -> void:
+	_syncing_bars = true
+	for entry in [[_h_bar, 0], [_v_bar, 1]]:
+		var bar: ScrollBar = entry[0]
+		var axis: int = entry[1]
+		var total := scaled[axis] + END_MARGIN
+		bar.visible = total > _board.size[axis] + 0.5
+		bar.max_value = total
+		bar.page = _board.size[axis]
+		bar.value = -_pan[axis]
+	_syncing_bars = false
+
+func _on_bar_changed(pan: Vector2) -> void:
+	if not _syncing_bars:
+		set_pan(pan)
+
+# The content's minimum size changed (a rebuild, a longer column...): resize it once, after the layout settles.
+func _queue_content_resize() -> void:
+	if _content_resize_queued:
+		return
+	_content_resize_queued = true
+	_resize_content.call_deferred()
+
+func _resize_content() -> void:
+	_content_resize_queued = false
+	_content.size = _content.get_combined_minimum_size()
+	_apply_view()
+
+# True when the mouse is over the board and nothing else (a dialog, another editor panel) is under it.
+func _mouse_over_board() -> bool:
+	var hovered := get_viewport().gui_get_hovered_control()
+	if hovered == null or not (hovered == self or is_ancestor_of(hovered)):
+		return false
+	return _board.get_global_rect().has_point(_mouse)
+
+# The last mouse position in board coordinates.
+func _board_mouse() -> Vector2:
+	return _board.get_global_transform().affine_inverse() * _mouse
+
+func _input(event: InputEvent) -> void:
+	if not is_visible_in_tree():
+		return
+	if event is InputEventMouse:
+		_mouse = (event as InputEventMouse).global_position
+	var mb := event as InputEventMouseButton
+	if mb != null:
+		if _panning and mb.button_index == MOUSE_BUTTON_MIDDLE and not mb.pressed:
+			_panning = false
+			DisplayServer.cursor_set_shape(DisplayServer.CURSOR_ARROW)
+			get_viewport().set_input_as_handled()
+			return
+		if not mb.pressed or not _mouse_over_board():
+			return
+		match mb.button_index:
+			MOUSE_BUTTON_WHEEL_UP:
+				set_zoom(_zoom * ZOOM_STEP, _board_mouse())
+				get_viewport().set_input_as_handled()
+			MOUSE_BUTTON_WHEEL_DOWN:
+				set_zoom(_zoom / ZOOM_STEP, _board_mouse())
+				get_viewport().set_input_as_handled()
+			MOUSE_BUTTON_MIDDLE:
+				_panning = true
+				DisplayServer.cursor_set_shape(DisplayServer.CURSOR_DRAG)
+				get_viewport().set_input_as_handled()
+		return
+	var motion := event as InputEventMouseMotion
+	if motion != null and _panning:
+		set_pan(_pan + motion.relative)
+		DisplayServer.cursor_set_shape(DisplayServer.CURSOR_DRAG)
+		get_viewport().set_input_as_handled()
+		return
+	var key := event as InputEventKey
+	if key != null and key.pressed and not key.echo and key.keycode == KEY_0 and key.is_command_or_control_pressed() and _mouse_over_board():
+		set_zoom(1.0)
+		get_viewport().set_input_as_handled()
+
+# While something is dragged: pans when the mouse is within EDGE_MARGIN of a board edge, faster closer to it.
+func _process(delta: float) -> void:
+	if not get_viewport().gui_is_dragging():
+		set_process(false)
+		return
+	var mouse := _board_mouse()
+	if not Rect2(Vector2.ZERO, _board.size).has_point(mouse):
+		return
+	var velocity := Vector2(_edge_speed(mouse.x, _board.size.x), _edge_speed(mouse.y, _board.size.y))
+	if velocity != Vector2.ZERO:
+		set_pan(_pan + velocity * delta)
+
+static func _edge_speed(position: float, length: float) -> float:
+	if position < EDGE_MARGIN:
+		return EDGE_SPEED * (1.0 - position / EDGE_MARGIN)
+	if position > length - EDGE_MARGIN:
+		return -EDGE_SPEED * (1.0 - (length - position) / EDGE_MARGIN)
+	return 0.0
+
+
+#
 # Reordering views and lanes (T-029)
 #
 
@@ -488,14 +668,14 @@ func _gap_marker(panels: Array, index: int, vertical: bool) -> Rect2:
 	var y := rect.position.y - 4.0 if before else rect.end.y + 1.0
 	return Rect2(rect.position.x, y, rect.size.x, 3.0)
 
-func _catcher_can_drop(_at_position: Vector2, data: Variant) -> bool:
-	var drop := structure_drop(data, get_global_mouse_position())
+func _catcher_can_drop(at_position: Vector2, data: Variant) -> bool:
+	var drop := structure_drop(data, _drop_catcher.get_global_transform() * at_position)
 	show_status(drop.reason, drop.ok)
 	_set_drop_marker(drop.marker)
 	return drop.ok
 
-func _catcher_drop(_at_position: Vector2, data: Variant) -> void:
-	apply_structure_drop(data, get_global_mouse_position())
+func _catcher_drop(at_position: Vector2, data: Variant) -> void:
+	apply_structure_drop(data, _drop_catcher.get_global_transform() * at_position)
 
 func _set_drop_marker(global_rect: Rect2) -> void:
 	_drop_marker = Rect2() if global_rect.has_area() == false else _drop_catcher.get_global_transform().affine_inverse() * global_rect

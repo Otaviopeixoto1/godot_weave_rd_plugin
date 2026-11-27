@@ -25,6 +25,7 @@ var _add_view: Button
 var _save: Button
 var _reload: Button
 var _issues: Label
+var _zoom: Button
 var _open_dialog: EditorFileDialog
 var _new_dialog: EditorFileDialog
 var _menu_webs: PackedStringArray = []
@@ -66,6 +67,13 @@ func _init() -> void:
 	_add_view.pressed.connect(func(): _canvas.pick_view_slot(_add_view))
 	toolbar.add_child(_add_view)
 
+	_zoom = Button.new()
+	_zoom.flat = true
+	_zoom.text = "100%"
+	_zoom.tooltip_text = "Board zoom. Mouse wheel over the board zooms, the middle mouse button pans, and dragging near an edge scrolls.
+Click (or Ctrl+0 over the board) to reset to 100%."
+	toolbar.add_child(_zoom)
+
 	_issues = Label.new()
 	_issues.mouse_filter = Control.MOUSE_FILTER_PASS
 	toolbar.add_child(_issues)
@@ -92,6 +100,8 @@ func _init() -> void:
 	_canvas.size_flags_stretch_ratio = 2.0
 	_canvas.custom_minimum_size.y = 220
 	_canvas.status_changed.connect(_on_status_changed)
+	_canvas.zoom_changed.connect(func(zoom: float): _zoom.text = "%d%%" % roundi(zoom * 100.0))
+	_zoom.pressed.connect(func(): _canvas.set_zoom(1.0))
 	split.add_child(_canvas)
 
 	_matrix = WeaverMatrix.new().setup(model, _canvas)
